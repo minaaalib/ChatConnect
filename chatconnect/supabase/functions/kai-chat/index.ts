@@ -24,6 +24,9 @@ const env = (name: string) => Deno.env.get(name) ?? "";
 
 const GEMINI_API_KEY = env("GEMINI_API_KEY");
 const MODEL = env("GEMINI_MODEL") || "gemini-3.5-flash-lite";
+// Tried when the main model is overloaded (503) or too slow, so Kai still
+// answers when Google has a busy moment.
+const BACKUP_MODEL = env("GEMINI_BACKUP_MODEL") || "gemini-3.1-flash-lite";
 // Provided by Supabase.
 const SUPABASE_URL = env("SUPABASE_URL").replace(/\/$/, "");
 const SUPABASE_ANON_KEY = env("SUPABASE_ANON_KEY");
@@ -31,8 +34,11 @@ const SUPABASE_ANON_KEY = env("SUPABASE_ANON_KEY");
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_HISTORY_TURNS = 20;
 const MAX_TURN_CHARS = 2000;
+// One try on the main model, then one on the backup. The app waits 30s in
+// all, so the two timeouts together stay under that.
+const GEMINI_MODELS = [...new Set([MODEL, BACKUP_MODEL])];
 const GEMINI_ATTEMPTS = 2;
-const GEMINI_TIMEOUT_MS = 12_000;
+const GEMINI_TIMEOUT_MS = [15_000, 12_000];
 
 const ACTIONS = ["NONE", "START_BREATHING", "OPEN_JOURNAL", "BOOK_APPOINTMENT"];
 
@@ -178,12 +184,17 @@ type KaiReply = {
   action: string;
 };
 
-async function askGemini(history: Turn[], message: string): Promise<KaiReply | "blocked"> {
+async function askGemini(
+  history: Turn[],
+  message: string,
+  model: string,
+  timeoutMs: number,
+): Promise<KaiReply | "blocked"> {
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
-      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
@@ -263,7 +274,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const path = new URL(req.url).pathname;
   if (req.method === "GET" && path.endsWith("/health")) {
-    return json({ status: "ok", model: MODEL });
+    return json({ status: "ok", model: MODEL, backup_model: BACKUP_MODEL });
   }
   if (req.method !== "POST") return json({ detail: "Not found" }, 404);
 
@@ -314,7 +325,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   for (let attempt = 1; attempt <= GEMINI_ATTEMPTS; attempt++) {
     try {
-      const parsed = await askGemini(history, message);
+      const model = GEMINI_MODELS[Math.min(attempt, GEMINI_MODELS.length) - 1];
+      const parsed = await askGemini(
+        history,
+        message,
+        model,
+        GEMINI_TIMEOUT_MS[attempt - 1] ?? GEMINI_TIMEOUT_MS[0],
+      );
       if (parsed === "blocked") return json(BLOCKED_FALLBACK);
       const reply = parsed.reply.trim();
       if (!reply) throw new Error("empty reply");
